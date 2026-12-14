@@ -68,7 +68,7 @@ Inside Username Finder (open it from the shortcut, or type `usernamefinder` with
 /find 5l roblox 50          50 free 5-letter Roblox names
 ```
 
-Press **Esc** or **Ctrl+C** while a search runs to stop it early. You keep what it found and go straight back to the prompt. Other commands: `/check coral veil`, `/list`, `/clear`, `/help` and `/quit`. Pressing Enter on an empty line no longer closes the app.
+Press **Esc** or **Ctrl+C** while a search runs to stop it early. You keep what it found and go straight back to the prompt. Other commands: `/check coral veil`, `/list`, `/forget`, `/clear`, `/help` and `/quit`. Pressing Enter on an empty line no longer closes the app.
 
 | Pattern | Means |
 |---|---|
@@ -76,10 +76,14 @@ Press **Esc** or **Ctrl+C** while a search runs to stop it early. You keep what 
 | `4l` | 4 letters only |
 | `5n` | 5 numbers only |
 
-- Free names show up as they're found, and the full list is copied to your clipboard at the end.
-- **Minecraft** is fast. It asks Mojang about 10 names at once, then double-checks every free one with all three Minecraft sources before listing it. A few "free" Minecraft names still can't be claimed, for example names with blocked words or names in their 37-day hold after a change.
-- **Other platforms** use their normal checks, a few names at a time. If a site starts blocking checks, the search stops early and tells you.
-- It stops after checking 2,000 names. Raise that with `-MaxChecks 10000`.
+- **Fast mode.** Each search runs in three steps:
+  1. **Scan.** Minecraft, Roblox and Lichess have official bulk lookups, so it checks many names per request: 10 on Minecraft, 200 on Roblox, 300 on Lichess. Every other platform spreads names across all of its lookup sites at once, with each site checking different names.
+  2. **Confirm.** Names that look free get the full multi-source check together. Only names that pass are listed.
+  3. **Remember.** Names found taken are saved for 30 days, so the next `/find` skips them. `/forget` (or `-NoCache`) turns that off.
+- **Speed.** Each site runs as fast as it allows. Its speed climbs while it keeps answering and drops automatically when it replies "slow down" (HTTP 429), so you don't get blocked. In bursts, tests ran at about 2,500 names/sec on Lichess, 700/sec on Roblox and 170/sec on Minecraft. Mojang only allows about 600 requests per 10 minutes, so long Minecraft runs settle near 10 names/sec.
+- If a bulk lookup keeps blocking, it switches to that platform's normal lookups. If everything blocks, it stops and tells you.
+- Free names show up as they're confirmed, and the full list is copied to your clipboard at the end. A few "free" Minecraft names still can't be claimed, for example names with blocked words or names in their 37-day hold after a change.
+- It stops after checking 20,000 names. Raise that with `-MaxChecks 100000`.
 - Almost every short name (2-3 characters) is already taken on big platforms, so expect few or no results there. 4-5 characters works much better.
 - **Discord can't be checked.** Discord only says whether a name is free while you're logged in, and having a script check names on your account breaks Discord's rules and can get it banned. `-On Discord` gives you random names marked **NOT CHECKED** to try yourself in Settings > My Account > Username.
 

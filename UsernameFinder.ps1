@@ -23,6 +23,9 @@
 .EXAMPLE
     .\UsernameFinder.ps1 -Generate 4l -On Minecraft -Count 25
     Finds 25 free 4-letter Minecraft names. Patterns: 3c = 3 letters/numbers, 4l = 4 letters, 5n = 5 numbers.
+    Uses bulk lookups where a platform has them (Minecraft, Roblox, Lichess) and every lookup site
+    at once elsewhere, each at the fastest speed that site allows. Names found taken are remembered
+    for 30 days so later searches skip them (-NoCache turns that off).
 #>
 [CmdletBinding()]
 param(
@@ -39,7 +42,8 @@ param(
     [string]$Generate,        # find free names: 3c = 3 letters/numbers, 4l = 4 letters, 5n = 5 numbers
     [Alias('On')][string]$Platform,   # where to look with -Generate, e.g. Minecraft
     [ValidateRange(1, 500)][int]$Count = 25,          # how many free names to find
-    [ValidateRange(10, 50000)][int]$MaxChecks = 2000, # give up after checking this many names
+    [ValidateRange(10, 1000000)][int]$MaxChecks = 20000, # give up after checking this many names
+    [switch]$NoCache,         # -Generate: don't skip (or save) names already found taken
     [int]$TimeoutSeconds = 12
 )
 
@@ -586,6 +590,20 @@ function Invoke-SelfTest {
         Write-Host ('  ' + ''.PadRight(14) + 'final'.PadRight(10) + $kv.PadRight(13) + $rv.PadRight(14)) -ForegroundColor DarkGray -NoNewline
         if ($good) { Write-Host 'correct' -ForegroundColor DarkGray } else { Write-Host 'CHECK THIS ONE' -ForegroundColor Yellow }
     }
+    $bulkPlats = @($Plats | Where-Object { $BulkScans.ContainsKey($_.Name) })
+    if ($bulkPlats.Count) {
+        Write-Host ''
+        Write-Host '  BULK LOOKUPS (used by /find)' -ForegroundColor DarkGray
+        foreach ($p in $bulkPlats) {
+            $lane = New-Lane $p.Name $BulkScans[$p.Name] $null $false 1
+            $kn = $KnownAccounts[$p.Name].ToLower()
+            $res = Receive-BulkResult $lane (Start-BulkRequest $lane @($kn, $rand))
+            Write-Host ('  ' + $p.Name.PadRight(14) + 'bulk'.PadRight(10)) -NoNewline
+            if (-not $res.Taken) { Write-Host "blocked (HTTP $($res.Code))" -ForegroundColor Yellow; $blocked++ }
+            elseif ($res.Taken.ContainsKey($kn) -and -not $res.Taken.ContainsKey($rand)) { Write-Host 'OK' -ForegroundColor Green; $ok++ }
+            else { Write-Host 'WRONG' -ForegroundColor Red; $wrong++ }
+        }
+    }
     Write-Host ''
     Write-Host "  $ok sources correct, $wrong wrong, $blocked blocked on this network." -ForegroundColor White
     if ($wrong -gt 0) { Write-Host '  A WRONG source means that site changed how it works. Report it so the check can be fixed.' -ForegroundColor Yellow }
@@ -711,35 +729,236 @@ function Get-PoolName($pool) {
         return $n
     }
     if ($pool.Seen.Count -ge $pool.Space) { return $null }
+    $buf = New-Object char[] $pool.Length
     do {
-        $n = -join (1..$pool.Length | ForEach-Object { $pool.Chars[$Rng.Next($pool.Chars.Length)] })
+        for ($k = 0; $k -lt $pool.Length; $k++) { $buf[$k] = $pool.Chars[$Rng.Next($pool.Chars.Length)] }
+        $n = -join $buf
     } while ($pool.Seen.ContainsKey($n))
     $pool.Seen[$n] = $true
     $n
 }
 
-# Asks Mojang about up to 10 names at once. Returns @{ name = $true } for names that HAVE an
-# account, or $null if Mojang didn't answer (rate limit / outage).
-function Test-MinecraftBatch([string[]]$names) {
-    $body = '[' + (($names | ForEach-Object { '"' + $_ + '"' }) -join ',') + ']'
-    foreach ($url in 'https://api.minecraftservices.com/minecraft/profile/lookup/bulk/byname', 'https://api.mojang.com/profiles/minecraft') {
-        try {
-            $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, $url)
-            [void]$req.Headers.TryAddWithoutValidation('User-Agent', $UserAgent)
-            $req.Content = New-Object System.Net.Http.StringContent($body, [System.Text.Encoding]::UTF8, 'application/json')
-            $resp = $Client.SendAsync($req).GetAwaiter().GetResult()
-            $code = [int]$resp.StatusCode
-            $text = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            $resp.Dispose()
-            if ($code -eq 429) { return $null }
-            if ($code -ne 200) { continue }
-            $taken = @{}
-            $profiles = $text | ConvertFrom-Json   # (kept in a variable: PS 5.1 hands a JSON list back as one object)
-            foreach ($prof in $profiles) { if ($prof.name) { $taken[$prof.name.ToLower()] = $true } }
-            return $taken
-        } catch { }
+# --------------------------------------------------------------------------- #
+#  Fast /find engine
+#  1) Scan: official bulk lookups where a platform has one (Minecraft 10 names per
+#     request, Roblox 200, Lichess 300). Every other platform uses all of its lookup
+#     sites at once, each one checking different names. Each site gets its own speed:
+#     it climbs while the site answers and backs off by itself when the site says
+#     "slow down" (429), so nothing gets hammered.
+#  2) Confirm: names that looked free get the full multi-source check, together.
+#  3) Remember: names found taken are saved for 30 days, so later searches skip them.
+# --------------------------------------------------------------------------- #
+$BulkScans = @{
+    'Minecraft' = @{ Size = 10; Max = 6; Type = 'application/json'
+        Urls = @('https://api.minecraftservices.com/minecraft/profile/lookup/bulk/byname', 'https://api.mojang.com/profiles/minecraft')
+        Body = { param($names) '[' + (($names | ForEach-Object { '"' + $_ + '"' }) -join ',') + ']' }
+        Parse = { param($text)
+            $t = @{}
+            $list = $text | ConvertFrom-Json   # (kept in a variable: PS 5.1 hands a JSON list back as one object)
+            foreach ($x in $list) { if ($x.name) { $t[([string]$x.name).ToLower()] = $true } }
+            $t } }
+    'Roblox' = @{ Size = 200; Max = 4; Type = 'application/json'
+        Urls = @('https://users.roblox.com/v1/usernames/users')
+        Body = { param($names) '{"usernames":[' + (($names | ForEach-Object { '"' + $_ + '"' }) -join ',') + '],"excludeBannedUsers":false}' }
+        Parse = { param($text)
+            $t = @{}
+            $j = $text | ConvertFrom-Json
+            if ($null -eq $j.data) { throw 'no data' }
+            foreach ($x in @($j.data)) {
+                if ($x.requestedUsername) { $t[([string]$x.requestedUsername).ToLower()] = $true }
+                if ($x.name) { $t[([string]$x.name).ToLower()] = $true }
+            }
+            $t } }
+    'Lichess' = @{ Size = 300; Max = 2; Type = 'text/plain'
+        Urls = @('https://lichess.org/api/users')
+        Body = { param($names) $names -join ',' }
+        Parse = { param($text)
+            $t = @{}
+            $list = $text | ConvertFrom-Json
+            foreach ($x in $list) { if ($x.id) { $t[([string]$x.id).ToLower()] = $true } }
+            $t } }
+}
+
+$CacheDays = 30
+$CacheBase = $env:LOCALAPPDATA
+if (-not $CacheBase) { $CacheBase = [System.IO.Path]::GetTempPath() }
+$CacheDir = Join-Path $CacheBase 'UsernameFinder\cache'
+
+function Get-CacheFile([string]$platName) {
+    Join-Path $CacheDir ((($platName -replace '[^A-Za-z0-9]', '').ToLower()) + '.txt')
+}
+
+# Names found taken in the last 30 days: @{ name = 'yyyy-MM-dd' }
+function Read-TakenCache([string]$platName) {
+    $map = @{}
+    $f = Get-CacheFile $platName
+    if (-not (Test-Path -LiteralPath $f)) { return $map }
+    $cutoff = (Get-Date).AddDays(-$CacheDays).ToString('yyyy-MM-dd')
+    try {
+        foreach ($line in [System.IO.File]::ReadAllLines($f)) {
+            $tab = $line.IndexOf("`t")
+            if ($tab -lt 1) { continue }
+            $d = $line.Substring($tab + 1)
+            if ([string]::CompareOrdinal($d, $cutoff) -ge 0) { $map[$line.Substring(0, $tab)] = $d }
+        }
+    } catch { }
+    $map
+}
+
+function Save-TakenCache([string]$platName, $map) {
+    try {
+        [void][System.IO.Directory]::CreateDirectory($CacheDir)
+        $lines = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($k in $map.Keys) { $lines.Add("$k`t$($map[$k])") }
+        $f = Get-CacheFile $platName
+        $tmp = $f + '.tmp'
+        [System.IO.File]::WriteAllLines($tmp, $lines.ToArray())
+        Move-Item -LiteralPath $tmp -Destination $f -Force
+    } catch { }
+}
+
+function Clear-TakenCache {
+    $n = 0
+    if (Test-Path -LiteralPath $CacheDir) {
+        foreach ($f in (Get-ChildItem -LiteralPath $CacheDir -File -ErrorAction SilentlyContinue)) {
+            try { Remove-Item -LiteralPath $f.FullName -Force; $n++ } catch { }
+        }
     }
+    $n
+}
+
+# One "lane" = one lookup site, with its own speed
+function New-Lane([string]$Label, $Bulk, $Chk, [bool]$IsPage, [int]$Max) {
+    $size = 1
+    if ($Bulk) { $size = $Bulk.Size }
+    [pscustomobject]@{
+        Label = $Label; Bulk = $Bulk; Chk = $Chk; IsPage = $IsPage; UrlIdx = 0; Size = $size
+        Conc = [math]::Min(3, $Max); Max = $Max; Wait = 0; CoolUntil = [datetime]::MinValue
+        Bad = 0; Dead = $false; G = 0; U = 0; RL = 0
+    }
+}
+
+function New-SourceLanes($p) {
+    $pages = $PageSources[$p.Name]
+    $i = 0
+    foreach ($n in @('', '2', '3', '4')) {
+        if (-not $p["Url$n"]) { continue }
+        $chk = @{ Url = $p["Url$n"]; Check = $p["Check$n"]; Headers = $p["Headers$n"]; Method = $p["Method$n"]; Body = $p["Body$n"] }
+        $i++
+        New-Lane "$($p.Name) source $i" $null $chk ($pages -contains $i) 8
+    }
+}
+
+function Start-BulkRequest($lane, [string[]]$names) {
+    $b = $lane.Bulk
+    $url = $b.Urls[$lane.UrlIdx % $b.Urls.Count]
+    $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, $url)
+    [void]$req.Headers.TryAddWithoutValidation('User-Agent', $UserAgent)
+    [void]$req.Headers.TryAddWithoutValidation('Accept', 'application/json')
+    $req.Content = New-Object System.Net.Http.StringContent([string](& $b.Body $names), [System.Text.Encoding]::UTF8, $b.Type)
+    $Client.SendAsync($req)
+}
+
+# @{ Code = http code (0 = network error); Taken = @{ name = $true } or $null }
+function Receive-BulkResult($lane, $task) {
+    $code = 0; $taken = $null
+    try {
+        $resp = $task.GetAwaiter().GetResult()
+        $code = [int]$resp.StatusCode
+        $text = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        $resp.Dispose()
+        if ($code -eq 200) { $taken = & $lane.Bulk.Parse $text }
+    } catch { $taken = $null }
+    if (-not ($taken -is [hashtable])) { $taken = $null }
+    @{ Code = $code; Taken = $taken }
+}
+
+# Next name to scan: retries first, then fresh names (skipping not-allowed and known-taken ones)
+function Get-NextScanName($st) {
+    if ($st.Retry.Count -gt 0) { $n = $st.Retry[0]; $st.Retry.RemoveAt(0); return $n }
+    while ($st.Issued -lt $st.Limit) {
+        $n = Get-PoolName $st.Pool
+        if ($null -eq $n) { break }
+        if ($st.Rule -and -not ($n -cmatch $st.Rule)) { continue }
+        if ($st.Cache.ContainsKey($n)) { $st.Skipped++; continue }
+        $st.Issued++
+        return $n
+    }
+    $st.Exhausted = $true
     return $null
+}
+
+function Push-Retry($st, [string]$n, [bool]$CountTry) {
+    if ($CountTry) {
+        $t = 1
+        if ($st.Tries.ContainsKey($n)) { $t = $st.Tries[$n] + 1 }
+        $st.Tries[$n] = $t
+        if ($t -gt 3) { $st.Unclear++; $st.Scanned++; return }   # gave no clear answer 3 times: skip it
+    }
+    $st.Retry.Add($n)
+}
+
+function Add-Taken($st, [string]$n) {
+    $st.Cache[$n] = $st.Today
+    $st.NewTaken++
+}
+
+function Complete-ScanJob($job, $st, $cands) {
+    $lane = $job.Lane
+    if ($lane.Bulk) {
+        $res = Receive-BulkResult $lane $job.Task
+        if ($res.Taken) {
+            $lane.G++
+            if ($lane.Size -lt $lane.Bulk.Size) { $lane.Size = [math]::Min($lane.Bulk.Size, $lane.Size * 2) }
+            foreach ($n in $job.Names) {
+                $st.Scanned++
+                if ($res.Taken.ContainsKey($n)) { Add-Taken $st $n } else { $cands.Add($n) }
+            }
+            return
+        }
+        $code = $res.Code
+        if ($code -eq 400 -and $job.Names.Count -gt 1) {
+            # too many names in one request: send fewer next time
+            $lane.Size = [math]::Max(1, [int][math]::Floor($job.Names.Count / 2)); $lane.U++
+            foreach ($n in $job.Names) { Push-Retry $st $n $false }
+            return
+        }
+        if ($code -eq 0 -or $code -eq 403 -or $RetryCodes -contains $code) { $lane.RL++; $count = $false }
+        else { $lane.U++; $lane.UrlIdx++; $count = $true }
+        foreach ($n in $job.Names) { Push-Retry $st $n $count }
+        return
+    }
+    $r = Complete-Request $job
+    if ($null -eq $r) { $lane.RL++; Push-Retry $st $job.U $false; return }
+    switch ($r.Status) {
+        'taken'     { $lane.G++; $st.Scanned++; Add-Taken $st $job.U }
+        'available' { $lane.G++; $st.Scanned++; $cands.Add($job.U) }
+        'likely'    { $lane.G++; $st.Scanned++; $cands.Add($job.U) }
+        'invalid'   { $lane.G++; $st.Scanned++ }
+        default {
+            if ($job.Code -eq 403 -or $RetryCodes -contains $job.Code) { $lane.RL++; Push-Retry $st $job.U $false }
+            else { $lane.U++; Push-Retry $st $job.U $true }
+        }
+    }
+}
+
+# Speeds a site up while it answers, backs it off when it says slow down
+function Update-LaneSpeed($lane) {
+    if ($lane.RL -gt 0) {
+        $lane.Bad++
+        $lane.Conc = [math]::Max(1, [int][math]::Floor($lane.Conc / 2))
+        if ($lane.Wait -lt 2000) { $lane.Wait = 2000 } else { $lane.Wait = [math]::Min(60000, $lane.Wait * 2) }
+        $lane.CoolUntil = (Get-Date).AddMilliseconds($lane.Wait)
+    } elseif ($lane.U -gt $lane.G) {
+        $lane.Bad++
+    } elseif ($lane.G -gt 0) {
+        $lane.Bad = 0
+        $lane.Conc = [math]::Min($lane.Max, $lane.Conc + 1)
+        $lane.Wait = [int][math]::Floor($lane.Wait / 2)
+        if ($lane.Wait -lt 500) { $lane.Wait = 0 }
+        if ($lane.Wait -gt 0) { $lane.CoolUntil = (Get-Date).AddMilliseconds($lane.Wait) }
+    }
+    if ($lane.Bad -ge 6) { $lane.Dead = $true }
 }
 
 function Write-NameGrid([string[]]$names, $color) {
@@ -823,8 +1042,36 @@ function Invoke-GenerateCore([string]$Pattern, [string]$Where, [int]$Want) {
 
     $pool = New-NamePool $len $chars
     $limit = [math]::Min($MaxChecks, $pool.Space)
+    $cache = @{}
+    if (-not $NoCache) { $cache = Read-TakenCache $plat.Name }
+    $known = $cache.Count
+    $rule = $null
+    if ($plat.Rule) { $rule = "^(?:$($plat.Rule))$" }
+    $st = @{
+        Pool = $pool; Cache = $cache; Limit = $limit; Rule = $rule; Issued = 0; Skipped = 0; Scanned = 0
+        Unclear = 0; NewTaken = 0; Exhausted = $false; Tries = @{}; Today = (Get-Date).ToString('yyyy-MM-dd')
+        Retry = (New-Object 'System.Collections.Generic.List[string]')
+    }
+
+    $lanes = New-Object 'System.Collections.Generic.List[object]'
+    $hasBulk = $BulkScans.ContainsKey($plat.Name)
+    $fellBack = $false
+    if ($hasBulk) {
+        $b = $BulkScans[$plat.Name]
+        $lanes.Add((New-Lane "$($plat.Name) bulk lookup" $b $null $false $b.Max))
+    } else {
+        foreach ($l in @(New-SourceLanes $plat)) { $lanes.Add($l) }
+    }
+
     Write-Host ''
     Write-Host "  Looking for $Want free $label names on $($plat.Name)..." -ForegroundColor Magenta
+    if ($hasBulk) {
+        Write-Host "  Fast mode: $($plat.Name)'s bulk lookup checks up to $($BulkScans[$plat.Name].Size) names per request." -ForegroundColor DarkGray
+    } else {
+        Write-Host "  Fast mode: $($lanes.Count) lookup site(s) for $($plat.Name), each scanning different names at the same time." -ForegroundColor DarkGray
+    }
+    Write-Host '  Runs as fast as each site allows and slows down by itself when a site says to.' -ForegroundColor DarkGray
+    if ($known -gt 0) { Write-Host "  Remembers $known $($plat.Name) names already found taken, so it skips those." -ForegroundColor DarkGray }
     if ($pool.Space -le 50000 -and $len -le 3) {
         Write-Host "  Heads up: almost every short name like this is already taken, so this may find few or none." -ForegroundColor DarkGray
     }
@@ -833,71 +1080,120 @@ function Invoke-GenerateCore([string]$Pattern, [string]$Where, [int]$Want) {
 
     $free = New-Object 'System.Collections.Generic.List[string]'
     $likely = New-Object 'System.Collections.Generic.List[string]'
-    $checked = 0; $unclearStreak = 0; $blocked = $false; $stopped = $false
+    $cands = New-Object 'System.Collections.Generic.List[string]'
+    $blocked = $false; $stopped = $false
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastDraw = [datetime]::MinValue
+    $activity = "Finding $label names on $($plat.Name)"
 
-    $found = {
-        param($row)
-        $script:AllResults += $row
-        if ($row.Status -eq 'available') {
-            $free.Add($row.Username)
-            Write-Host ("  {0,3}. {1}" -f $free.Count, $row.Username) -ForegroundColor Green
-        } elseif ($row.Status -eq 'likely') {
-            $likely.Add($row.Username)
-        }
-    }
+    try {
+        while ($free.Count -lt $Want) {
+            if (Test-StopKey) { $stopped = $true; break }
 
-    while ($free.Count -lt $Want -and $checked -lt $limit -and -not $blocked) {
-        if (Test-StopKey) { $stopped = $true; break }
-        Write-Progress -Activity "Finding $label names on $($plat.Name)" -Status "Checked $checked, found $($free.Count) of $Want" -PercentComplete ([int](100 * $free.Count / $Want))
-
-        if ($plat.Name -eq 'Minecraft') {
-            # fast path: 10 names per question to Mojang, then confirm the free ones properly
-            $batch = @(for ($i = 0; $i -lt 10 -and $checked + $i -lt $limit; $i++) { $n = Get-PoolName $pool; if ($null -eq $n) { break }; $n })
-            if ($batch.Count -eq 0) { break }
-            $taken = Test-MinecraftBatch $batch
-            if ($null -eq $taken) {
-                $unclearStreak++
-                if ($unclearStreak -ge 6) { $blocked = $true; break }
-                if (Wait-OrStop (5000 * $unclearStreak)) { $stopped = $true; break }   # Mojang said slow down
+            # ---- confirm: once there are enough names that look free (or nothing left to scan) ----
+            $need = $Want - $free.Count
+            $target = $need + [math]::Max(2, [int][math]::Ceiling($need / 4))
+            $noMore = $st.Exhausted -and $st.Retry.Count -eq 0
+            if ($cands.Count -ge $target -or ($noMore -and $cands.Count -gt 0)) {
+                $batch = $cands.ToArray(); $cands.Clear()
+                for ($i = 0; $i -lt $batch.Count -and $free.Count -lt $Want; $i += 8) {
+                    if (Test-StopKey) { $stopped = $true; break }
+                    $chunk = @($batch[$i..([math]::Min($i + 8, $batch.Count) - 1)])
+                    Write-Progress -Activity $activity -Status ("Confirming {0} names that look free (found {1} of {2})" -f $chunk.Count, $free.Count, $Want) -PercentComplete ([math]::Min(100, [int](100 * $free.Count / $Want)))
+                    $entries = @(foreach ($n in $chunk) { New-Entry $plat $n })
+                    foreach ($row in (Resolve-Entries $entries)) {
+                        $script:AllResults += $row
+                        if ($row.Status -eq 'available') {
+                            $free.Add($row.Username)
+                            Write-Host ("  {0,3}. {1}" -f $free.Count, $row.Username) -ForegroundColor Green
+                            if ($free.Count -ge $Want) { break }
+                        } elseif ($row.Status -eq 'likely') {
+                            $likely.Add($row.Username)
+                        } elseif ($row.Status -eq 'taken') {
+                            Add-Taken $st $row.Username
+                        }
+                    }
+                }
+                if ($stopped) { break }
                 continue
             }
-            $unclearStreak = 0
-            $checked += $batch.Count
-            $maybe = @($batch | Where-Object { -not $taken.ContainsKey($_.ToLower()) })
-            if ($maybe.Count) {
-                $entries = @(foreach ($n in $maybe) { New-Entry $plat $n })
-                foreach ($row in (Resolve-Entries $entries)) { & $found $row; if ($free.Count -ge $Want) { break } }
+            if ($noMore) { break }
+
+            # ---- scan ----
+            $now = Get-Date
+            $ready = @($lanes | Where-Object { -not $_.Dead -and $_.CoolUntil -le $now })
+            if ($ready.Count -eq 0) {
+                $alive = @($lanes | Where-Object { -not $_.Dead })
+                if ($alive.Count -eq 0) {
+                    if ($hasBulk -and -not $fellBack) {
+                        $fellBack = $true
+                        foreach ($l in @(New-SourceLanes $plat)) { $lanes.Add($l) }
+                        Write-Host "  $($plat.Name)'s bulk lookup is blocking right now, switching to its normal lookups." -ForegroundColor Yellow
+                        continue
+                    }
+                    $blocked = $true; break
+                }
+                $soonest = ($alive | Sort-Object CoolUntil | Select-Object -First 1).CoolUntil
+                $ms = [int][math]::Min(60000, [math]::Max(100, ($soonest - $now).TotalMilliseconds))
+                Write-Progress -Activity $activity -Status ("A site asked to slow down, waiting {0:N0}s (found {1} of {2})" -f ($ms / 1000), $free.Count, $Want) -PercentComplete ([math]::Min(100, [int](100 * $free.Count / $Want)))
+                if (Wait-OrStop $ms) { $stopped = $true; break }
+                continue
             }
-            if (Wait-OrStop 400) { $stopped = $true; break }
-        } else {
-            # any other platform: its normal checks, a few names at a time
-            $batch = @(for ($i = 0; $i -lt 6 -and $checked + $i -lt $limit; $i++) { $n = Get-PoolName $pool; if ($null -eq $n) { break }; $n })
-            if ($batch.Count -eq 0) { break }
-            $entries = @(foreach ($n in $batch) { New-Entry $plat $n })
-            foreach ($row in (Resolve-Entries $entries)) {
-                $checked++
-                if (@('unknown', 'error') -contains $row.Status) { $unclearStreak++ } else { $unclearStreak = 0 }
-                & $found $row
-                if ($free.Count -ge $Want) { break }
+
+            $jobs = New-Object 'System.Collections.Generic.List[object]'
+            foreach ($lane in $ready) {
+                $lane.G = 0; $lane.U = 0; $lane.RL = 0
+                for ($k = 0; $k -lt $lane.Conc; $k++) {
+                    if ($lane.Bulk) {
+                        $names = New-Object 'System.Collections.Generic.List[string]'
+                        while ($names.Count -lt $lane.Size) {
+                            $n = Get-NextScanName $st
+                            if ($null -eq $n) { break }
+                            $names.Add($n)
+                        }
+                        if ($names.Count -eq 0) { break }
+                        $arr = $names.ToArray()
+                        $jobs.Add([pscustomobject]@{ Lane = $lane; Names = $arr; Task = (Start-BulkRequest $lane $arr) })
+                    } else {
+                        $n = Get-NextScanName $st
+                        if ($null -eq $n) { break }
+                        $jobs.Add([pscustomobject]@{
+                            Lane = $lane; Names = @($n); Chk = $lane.Chk; U = $n; IsPage = $lane.IsPage
+                            Task = (Start-Request $lane.Chk $n); LastError = ''; Code = 0; Result = $null
+                        })
+                    }
+                }
             }
-            if ($unclearStreak -ge 24) { $blocked = $true; break }
-            if (Wait-OrStop 800) { $stopped = $true; break }
+            if ($jobs.Count -eq 0) { continue }
+            foreach ($job in $jobs) { Complete-ScanJob $job $st $cands }
+            foreach ($lane in $ready) { Update-LaneSpeed $lane }
+
+            if (((Get-Date) - $lastDraw).TotalMilliseconds -ge 250) {
+                $lastDraw = Get-Date
+                $rate = $st.Scanned / [math]::Max(0.001, $sw.Elapsed.TotalSeconds)
+                Write-Progress -Activity $activity -Status ("Scanned {0:N0} names ({1:N0}/sec), {2} look free, found {3} of {4}" -f $st.Scanned, $rate, $cands.Count, $free.Count, $Want) -PercentComplete ([math]::Min(100, [int](100 * $free.Count / $Want)))
+            }
         }
+    } finally {
+        Write-Progress -Activity 'Username Finder' -Completed
+        if (-not $NoCache -and $st.NewTaken -gt 0) { Save-TakenCache $plat.Name $st.Cache }
     }
-    Write-Progress -Activity 'Username Finder' -Completed
     $sw.Stop()
+    $secs = [math]::Max(0.001, $sw.Elapsed.TotalSeconds)
 
     Write-Host ''
     if ($stopped) { Write-Host '  Stopped.' -ForegroundColor Yellow }
     if ($free.Count) {
-        Write-Host ("  {0} free {1} names on {2}  (checked {3} in {4:N0}s)" -f $free.Count, $label, $plat.Name, $checked, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
+        Write-Host ("  {0} free {1} names on {2}" -f $free.Count, $label, $plat.Name) -ForegroundColor Green
         Write-Host ('  ' + ('-' * 76)) -ForegroundColor DarkGray
         Write-NameGrid @($free) 'White'
         try { Set-Clipboard -Value (@($free) -join "`r`n"); Write-Host '  Copied the list to your clipboard.' -ForegroundColor DarkGray } catch { }
     } else {
-        Write-Host ("  No free {0} names found on {1} after checking {2}." -f $label, $plat.Name, $checked) -ForegroundColor Yellow
+        Write-Host ("  No free {0} names found on {1}." -f $label, $plat.Name) -ForegroundColor Yellow
     }
+    $speed = "  Scanned {0:N0} names in {1:N1}s ({2:N0} names/sec)" -f $st.Scanned, $secs, ($st.Scanned / $secs)
+    if ($st.Skipped -gt 0) { $speed += (", skipped {0:N0} already known taken" -f $st.Skipped) }
+    Write-Host ($speed + '.') -ForegroundColor DarkGray
     if ($likely.Count) {
         Write-Host ''
         Write-Host '  Likely free too (not fully confirmed):' -ForegroundColor Cyan
@@ -905,10 +1201,13 @@ function Invoke-GenerateCore([string]$Pattern, [string]$Where, [int]$Want) {
     }
     if ($blocked) {
         Write-Host ''
-        Write-Host "  Stopped early: $($plat.Name) started blocking checks. Wait a few minutes and try again." -ForegroundColor Yellow
-    } elseif (-not $stopped -and $free.Count -lt $Want -and $checked -ge $limit) {
+        Write-Host "  Stopped early: $($plat.Name) is blocking checks right now. Wait a few minutes and try again." -ForegroundColor Yellow
+    } elseif (-not $stopped -and $free.Count -lt $Want -and $st.Issued -ge $limit) {
         Write-Host ''
-        Write-Host "  Stopped after $checked checks. Try a longer pattern, or raise the limit with -MaxChecks 10000." -ForegroundColor DarkGray
+        Write-Host "  Stopped after $limit checks. Try a longer pattern, or raise the limit with -MaxChecks 100000." -ForegroundColor DarkGray
+    } elseif (-not $stopped -and $free.Count -lt $Want -and $st.Exhausted) {
+        Write-Host ''
+        Write-Host "  Checked every possible $label name. Use /forget to recheck names it remembered as taken." -ForegroundColor DarkGray
     }
     if ($plat.Name -eq 'Minecraft' -and $free.Count) {
         Write-Host '  Note: a few "free" Minecraft names still can''t be claimed (blocked words or a name on its 37-day hold).' -ForegroundColor DarkGray
@@ -976,9 +1275,12 @@ if ($SelfTest) {
         Write-Host '    /find 4n github 10        10 free 4-number names on GitHub'
         Write-Host '      c = letters and numbers   l = letters only   n = numbers only' -ForegroundColor DarkGray
         Write-Host '      Press Esc or Ctrl+C to stop a search. You stay in Username Finder.' -ForegroundColor DarkGray
+        Write-Host '      Fast mode: bulk lookups on Minecraft, Roblox and Lichess, every lookup site at once elsewhere.' -ForegroundColor DarkGray
+        Write-Host '      Names found taken are remembered for 30 days, so the next /find skips them.' -ForegroundColor DarkGray
         Write-Host ''
         Write-Host '  OTHER' -ForegroundColor Magenta
         Write-Host '    /list                     show every platform'
+        Write-Host '    /forget                   forget the names /find remembered as taken'
         Write-Host '    /clear                    clear the screen'
         Write-Host '    /help                     show this'
         Write-Host '    /quit                     close Username Finder'
@@ -1018,6 +1320,10 @@ if ($SelfTest) {
                 { $_ -in 'list', 'platforms' } {
                     $Platforms | ForEach-Object { [pscustomobject]@{ Platform = $_.Name; Category = $_.Cat } } | Format-Table -AutoSize | Out-Host
                     Write-Host '  Discord is also accepted by /find, but its names can''t be checked (see /help).' -ForegroundColor DarkGray
+                }
+                { $_ -in 'forget', 'clearcache' } {
+                    $gone = Clear-TakenCache
+                    Write-Host "  Forgot the remembered taken names ($gone platform list(s) cleared)." -ForegroundColor Cyan
                 }
                 { $_ -in 'help', '?', 'h' } { Show-Help }
                 { $_ -in 'clear', 'cls' } { Clear-Host; Show-Banner }

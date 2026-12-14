@@ -49,7 +49,7 @@ More examples:
 .\UsernameFinder.cmd -List                             # show all platforms
 ```
 
-In the interactive prompt, put `*` after a name (`coral*`) to also try variations.
+In the interactive prompt, put `*` after a name (`coral*`) to also try variations. Type `/help` there to see every command.
 
 ### Find free names by pattern
 
@@ -61,7 +61,14 @@ usernamefinder -Generate 5c -On Roblox -Count 50        # 50 free 5-character (l
 usernamefinder -Generate 4n -On GitHub                  # 4-number names (25 by default)
 ```
 
-At the interactive prompt, type `4l minecraft 25` the same way.
+Inside Username Finder (open it from the shortcut, or type `usernamefinder` with no name), use `/find` so you never have to leave:
+
+```
+/find 4c minecraft          25 free 4-character Minecraft names
+/find 5l roblox 50          50 free 5-letter Roblox names
+```
+
+Press **Esc** or **Ctrl+C** while a search runs to stop it early. You keep what it found and go straight back to the prompt. Other commands: `/check coral veil`, `/list`, `/clear`, `/help` and `/quit`. Pressing Enter on an empty line no longer closes the app.
 
 | Pattern | Means |
 |---|---|

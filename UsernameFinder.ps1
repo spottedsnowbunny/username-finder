@@ -751,7 +751,38 @@ function Write-NameGrid([string[]]$names, $color) {
     }
 }
 
+# Esc or Ctrl+C stops a /find search and goes back to the prompt (instead of closing the app)
+function Test-StopKey {
+    try {
+        while ([Console]::KeyAvailable) {
+            $k = [Console]::ReadKey($true)
+            if ($k.Key -eq [ConsoleKey]::Escape) { return $true }
+            if ($k.Key -eq [ConsoleKey]::C -and ($k.Modifiers -band [ConsoleModifiers]::Control)) { return $true }
+        }
+    } catch { }
+    return $false
+}
+
+# Waits, but returns $true early if you press Esc / Ctrl+C
+function Wait-OrStop([int]$Milliseconds) {
+    $until = (Get-Date).AddMilliseconds($Milliseconds)
+    while ((Get-Date) -lt $until) {
+        if (Test-StopKey) { return $true }
+        Start-Sleep -Milliseconds 100
+    }
+    return $false
+}
+
 function Invoke-Generate([string]$Pattern, [string]$Where, [int]$Want) {
+    $Want = [math]::Max(1, [math]::Min(500, $Want))
+    # Ctrl+C becomes a normal key press while searching, so it can stop just the search
+    $oldCtrlC = $null
+    try { $oldCtrlC = [Console]::TreatControlCAsInput; [Console]::TreatControlCAsInput = $true } catch { }
+    try { Invoke-GenerateCore $Pattern $Where $Want }
+    finally { if ($null -ne $oldCtrlC) { try { [Console]::TreatControlCAsInput = $oldCtrlC } catch { } } }
+}
+
+function Invoke-GenerateCore([string]$Pattern, [string]$Where, [int]$Want) {
     if ($Pattern -notmatch '^(\d{1,2})([clnCLN])$') {
         Write-Warning "Pattern should look like 3c (3 letters/numbers), 4l (4 letters) or 5n (5 numbers)."
         return
@@ -797,12 +828,12 @@ function Invoke-Generate([string]$Pattern, [string]$Where, [int]$Want) {
     if ($pool.Space -le 50000 -and $len -le 3) {
         Write-Host "  Heads up: almost every short name like this is already taken, so this may find few or none." -ForegroundColor DarkGray
     }
-    Write-Host "  (Ctrl+C to stop. Stops after checking $limit names.)" -ForegroundColor DarkGray
+    Write-Host "  Press Esc or Ctrl+C to stop early (you'll keep what it found). Stops by itself after $limit checks." -ForegroundColor DarkGray
     Write-Host ''
 
     $free = New-Object 'System.Collections.Generic.List[string]'
     $likely = New-Object 'System.Collections.Generic.List[string]'
-    $checked = 0; $unclearStreak = 0; $blocked = $false
+    $checked = 0; $unclearStreak = 0; $blocked = $false; $stopped = $false
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
     $found = {
@@ -817,6 +848,7 @@ function Invoke-Generate([string]$Pattern, [string]$Where, [int]$Want) {
     }
 
     while ($free.Count -lt $Want -and $checked -lt $limit -and -not $blocked) {
+        if (Test-StopKey) { $stopped = $true; break }
         Write-Progress -Activity "Finding $label names on $($plat.Name)" -Status "Checked $checked, found $($free.Count) of $Want" -PercentComplete ([int](100 * $free.Count / $Want))
 
         if ($plat.Name -eq 'Minecraft') {
@@ -827,7 +859,7 @@ function Invoke-Generate([string]$Pattern, [string]$Where, [int]$Want) {
             if ($null -eq $taken) {
                 $unclearStreak++
                 if ($unclearStreak -ge 6) { $blocked = $true; break }
-                Start-Sleep -Seconds (5 * $unclearStreak)   # Mojang said slow down
+                if (Wait-OrStop (5000 * $unclearStreak)) { $stopped = $true; break }   # Mojang said slow down
                 continue
             }
             $unclearStreak = 0
@@ -837,7 +869,7 @@ function Invoke-Generate([string]$Pattern, [string]$Where, [int]$Want) {
                 $entries = @(foreach ($n in $maybe) { New-Entry $plat $n })
                 foreach ($row in (Resolve-Entries $entries)) { & $found $row; if ($free.Count -ge $Want) { break } }
             }
-            Start-Sleep -Milliseconds 400
+            if (Wait-OrStop 400) { $stopped = $true; break }
         } else {
             # any other platform: its normal checks, a few names at a time
             $batch = @(for ($i = 0; $i -lt 6 -and $checked + $i -lt $limit; $i++) { $n = Get-PoolName $pool; if ($null -eq $n) { break }; $n })
@@ -850,13 +882,14 @@ function Invoke-Generate([string]$Pattern, [string]$Where, [int]$Want) {
                 if ($free.Count -ge $Want) { break }
             }
             if ($unclearStreak -ge 24) { $blocked = $true; break }
-            Start-Sleep -Milliseconds 800
+            if (Wait-OrStop 800) { $stopped = $true; break }
         }
     }
     Write-Progress -Activity 'Username Finder' -Completed
     $sw.Stop()
 
     Write-Host ''
+    if ($stopped) { Write-Host '  Stopped.' -ForegroundColor Yellow }
     if ($free.Count) {
         Write-Host ("  {0} free {1} names on {2}  (checked {3} in {4:N0}s)" -f $free.Count, $label, $plat.Name, $checked, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
         Write-Host ('  ' + ('-' * 76)) -ForegroundColor DarkGray
@@ -873,7 +906,7 @@ function Invoke-Generate([string]$Pattern, [string]$Where, [int]$Want) {
     if ($blocked) {
         Write-Host ''
         Write-Host "  Stopped early: $($plat.Name) started blocking checks. Wait a few minutes and try again." -ForegroundColor Yellow
-    } elseif ($free.Count -lt $Want -and $checked -ge $limit) {
+    } elseif (-not $stopped -and $free.Count -lt $Want -and $checked -ge $limit) {
         Write-Host ''
         Write-Host "  Stopped after $checked checks. Try a longer pattern, or raise the limit with -MaxChecks 10000." -ForegroundColor DarkGray
     }
@@ -915,30 +948,93 @@ if ($SelfTest) {
 } else {
     # interactive mode (also used when double-clicked)
     try { $Host.UI.RawUI.WindowTitle = 'Username Finder' } catch {}
-    $banner = @(
-        '   _   _ ___ ___ ___ _  _   _   __  __ ___ ',
-        '  | | | / __| __| _ \ \| | /_\ |  \/  | __|',
-        '  | |_| \__ \ _||   / .` |/ _ \| |\/| | _| ',
-        '   \___/|___/___|_|_\_|\_/_/ \_\_|  |_|___|'
-    )
-    Write-Host ''
-    foreach ($line in $banner) { Write-Host $line -ForegroundColor Magenta }
-    Write-Host '                F  I  N  D  E  R' -ForegroundColor White
-    Write-Host ''
-    Write-Host "  Checks $($Plats.Count) platforms. Type names separated by spaces or commas." -ForegroundColor DarkGray
-    Write-Host "  Add a * after a name to also try variations (e.g. coral*). Leave blank to quit." -ForegroundColor DarkGray
-    Write-Host "  AVAILABLE = confirmed by strong sources.  LIKELY FREE = leans free, not fully confirmed." -ForegroundColor DarkGray
-    Write-Host "  Find free names by pattern: type e.g.  4l minecraft 25   (3c = 3 letters/numbers, 4l = 4 letters, 5n = 5 numbers)" -ForegroundColor DarkGray
-    while ($true) {
+
+    function Show-Banner {
+        $banner = @(
+            '   _   _ ___ ___ ___ _  _   _   __  __ ___ ',
+            '  | | | / __| __| _ \ \| | /_\ |  \/  | __|',
+            '  | |_| \__ \ _||   / .` |/ _ \| |\/| | _| ',
+            '   \___/|___/___|_|_\_|\_/_/ \_\_|  |_|___|'
+        )
         Write-Host ''
-        $line = Read-Host '  Username(s)'
-        if ([string]::IsNullOrWhiteSpace($line)) { break }
-        if ($line -match '^\s*(\d{1,2}[clnCLN])\s+(.+?)(?:\s+(\d{1,3}))?\s*$') {
+        foreach ($b in $banner) { Write-Host $b -ForegroundColor Magenta }
+        Write-Host '                F  I  N  D  E  R' -ForegroundColor White
+        Write-Host ''
+        Write-Host "  Type names to check them on $($Plats.Count) platforms, or a command. Type /help to see everything." -ForegroundColor DarkGray
+    }
+
+    function Show-Help {
+        Write-Host ''
+        Write-Host '  CHECK NAMES' -ForegroundColor Magenta
+        Write-Host '    coral                     check a name on every platform'
+        Write-Host '    coral, veil, kason        check several names'
+        Write-Host '    coral*                    also try variations (coral_, xcoral, coralhq...)'
+        Write-Host ''
+        Write-Host '  FIND FREE NAMES' -ForegroundColor Magenta
+        Write-Host '    /find 4c minecraft        25 free 4-character names on Minecraft'
+        Write-Host '    /find 5l roblox 50        50 free 5-letter names on Roblox'
+        Write-Host '    /find 4n github 10        10 free 4-number names on GitHub'
+        Write-Host '      c = letters and numbers   l = letters only   n = numbers only' -ForegroundColor DarkGray
+        Write-Host '      Press Esc or Ctrl+C to stop a search. You stay in Username Finder.' -ForegroundColor DarkGray
+        Write-Host ''
+        Write-Host '  OTHER' -ForegroundColor Magenta
+        Write-Host '    /list                     show every platform'
+        Write-Host '    /clear                    clear the screen'
+        Write-Host '    /help                     show this'
+        Write-Host '    /quit                     close Username Finder'
+        Write-Host ''
+        Write-Host '  AVAILABLE = confirmed by strong sources.  LIKELY FREE = leans free, not fully confirmed.' -ForegroundColor DarkGray
+    }
+
+    Show-Banner
+    $quit = $false
+    while (-not $quit) {
+        Write-Host ''
+        $line = Read-Host '  Username'
+        if ($null -eq $line) { break }   # input closed
+        $line = ($line -replace '[\x00-\x1F]', '').Trim()
+        if (-not $line) { continue }      # an empty line no longer closes the app
+
+        if ($line.StartsWith('/')) {
+            $parts = @($line.Substring(1).Trim() -split '\s+' | Where-Object { $_ })
+            $cmd = ''
+            if ($parts.Count) { $cmd = $parts[0].ToLower() }
+            switch ($cmd) {
+                { $_ -in 'find', 'f', 'gen', 'generate' } {
+                    if ($parts.Count -lt 3) {
+                        Write-Host '  Usage: /find <pattern> <platform> [how many]    e.g.  /find 4c minecraft 25' -ForegroundColor Yellow
+                        break
+                    }
+                    $want = 25
+                    $last = $parts.Count - 1
+                    if ($parts.Count -ge 4 -and $parts[$last] -match '^\d{1,3}$') { $want = [int]$parts[$last]; $last-- }
+                    $where = ($parts[2..$last]) -join ' '
+                    Invoke-Generate $parts[1] $where $want
+                }
+                { $_ -in 'check', 'c' } {
+                    if ($parts.Count -lt 2) { Write-Host '  Usage: /check coral veil' -ForegroundColor Yellow; break }
+                    Invoke-Search ($parts[1..($parts.Count - 1)])
+                }
+                { $_ -in 'list', 'platforms' } {
+                    $Platforms | ForEach-Object { [pscustomobject]@{ Platform = $_.Name; Category = $_.Cat } } | Format-Table -AutoSize | Out-Host
+                    Write-Host '  Discord is also accepted by /find, but its names can''t be checked (see /help).' -ForegroundColor DarkGray
+                }
+                { $_ -in 'help', '?', 'h' } { Show-Help }
+                { $_ -in 'clear', 'cls' } { Clear-Host; Show-Banner }
+                { $_ -in 'quit', 'exit', 'q' } { $quit = $true }
+                default { Write-Host "  Unknown command '/$cmd'. Type /help to see the commands." -ForegroundColor Yellow }
+            }
+            continue
+        }
+
+        # the old way still works too: "4l minecraft 25"
+        if ($line -match '^(\d{1,2}[clnCLN])\s+(.+?)(?:\s+(\d{1,3}))?$') {
             $want = 25
             if ($Matches[3]) { $want = [int]$Matches[3] }
             Invoke-Generate $Matches[1] $Matches[2] $want
             continue
         }
+
         $plain = @(); $varied = @()
         foreach ($n in (Get-NameList $line)) {
             if ($n.EndsWith('*')) { $varied += $n.TrimEnd('*') } else { $plain += $n }

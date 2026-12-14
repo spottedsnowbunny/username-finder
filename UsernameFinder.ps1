@@ -20,6 +20,9 @@
     .\UsernameFinder.ps1 -SelfTest
 .EXAMPLE
     .\UsernameFinder.ps1 -List
+.EXAMPLE
+    .\UsernameFinder.ps1 -Generate 4l -On Minecraft -Count 25
+    Finds 25 free 4-letter Minecraft names. Patterns: 3c = 3 letters/numbers, 4l = 4 letters, 5n = 5 numbers.
 #>
 [CmdletBinding()]
 param(
@@ -33,6 +36,10 @@ param(
     [switch]$List,            # list the platforms and exit
     [switch]$ShowSources,     # also print how each source voted
     [switch]$SelfTest,        # test every source against known accounts
+    [string]$Generate,        # find free names: 3c = 3 letters/numbers, 4l = 4 letters, 5n = 5 numbers
+    [Alias('On')][string]$Platform,   # where to look with -Generate, e.g. Minecraft
+    [ValidateRange(1, 500)][int]$Count = 25,          # how many free names to find
+    [ValidateRange(10, 50000)][int]$MaxChecks = 2000, # give up after checking this many names
     [int]$TimeoutSeconds = 12
 )
 
@@ -657,6 +664,225 @@ function Invoke-Search([string[]]$RawNames) {
 }
 
 # --------------------------------------------------------------------------- #
+#  Generate: find free names that fit a pattern (3c, 4l, 5n ...)
+# --------------------------------------------------------------------------- #
+$PatternSets  = @{ c = 'abcdefghijklmnopqrstuvwxyz0123456789'; l = 'abcdefghijklmnopqrstuvwxyz'; n = '0123456789' }
+$PatternWords = @{ c = 'letters/numbers'; l = 'letters'; n = 'numbers' }
+$PlatformAliases = @{
+    mc = 'Minecraft'; yt = 'YouTube'; ig = 'Instagram'; insta = 'Instagram'; tt = 'TikTok'; gh = 'GitHub'
+    rbx = 'Roblox'; chess = 'Chess.com'; itch = 'itch.io'; hn = 'Hacker News'; sc = 'SoundCloud'; dc = 'Discord'
+}
+$Rng = New-Object System.Random
+
+function Resolve-PlatformName([string]$text) {
+    $t = $text.Trim()
+    if ($PlatformAliases.ContainsKey($t.ToLower())) { $t = $PlatformAliases[$t.ToLower()] }
+    if ($t -eq 'Discord') { return 'Discord' }
+    $plain = ($t -replace '[^A-Za-z0-9]', '').ToLower()
+    foreach ($p in $Platforms) {
+        if (($p.Name -replace '[^A-Za-z0-9]', '').ToLower() -eq $plain) { return $p.Name }
+    }
+    return $null
+}
+
+# Hands out random names of one length/charset, never the same one twice
+function New-NamePool([int]$Length, [string]$Chars) {
+    $space = [math]::Pow($Chars.Length, $Length)
+    $pool = @{ Length = $Length; Chars = $Chars; Space = $space; Seen = @{}; List = $null; Next = 0 }
+    if ($space -le 120000) {
+        # small enough to list every name, then shuffle
+        $list = New-Object 'System.Collections.Generic.List[string]'
+        $sb = New-Object System.Text.StringBuilder
+        for ($i = 0; $i -lt $space; $i++) {
+            [void]$sb.Clear(); $v = $i
+            for ($k = 0; $k -lt $Length; $k++) { [void]$sb.Insert(0, $Chars[$v % $Chars.Length]); $v = [math]::Floor($v / $Chars.Length) }
+            $list.Add($sb.ToString())
+        }
+        for ($i = $list.Count - 1; $i -gt 0; $i--) { $j = $Rng.Next($i + 1); $tmp = $list[$i]; $list[$i] = $list[$j]; $list[$j] = $tmp }
+        $pool.List = $list
+    }
+    $pool
+}
+
+function Get-PoolName($pool) {
+    if ($pool.List) {
+        if ($pool.Next -ge $pool.List.Count) { return $null }
+        $n = $pool.List[$pool.Next]; $pool.Next = $pool.Next + 1
+        return $n
+    }
+    if ($pool.Seen.Count -ge $pool.Space) { return $null }
+    do {
+        $n = -join (1..$pool.Length | ForEach-Object { $pool.Chars[$Rng.Next($pool.Chars.Length)] })
+    } while ($pool.Seen.ContainsKey($n))
+    $pool.Seen[$n] = $true
+    $n
+}
+
+# Asks Mojang about up to 10 names at once. Returns @{ name = $true } for names that HAVE an
+# account, or $null if Mojang didn't answer (rate limit / outage).
+function Test-MinecraftBatch([string[]]$names) {
+    $body = '[' + (($names | ForEach-Object { '"' + $_ + '"' }) -join ',') + ']'
+    foreach ($url in 'https://api.minecraftservices.com/minecraft/profile/lookup/bulk/byname', 'https://api.mojang.com/profiles/minecraft') {
+        try {
+            $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, $url)
+            [void]$req.Headers.TryAddWithoutValidation('User-Agent', $UserAgent)
+            $req.Content = New-Object System.Net.Http.StringContent($body, [System.Text.Encoding]::UTF8, 'application/json')
+            $resp = $Client.SendAsync($req).GetAwaiter().GetResult()
+            $code = [int]$resp.StatusCode
+            $text = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            $resp.Dispose()
+            if ($code -eq 429) { return $null }
+            if ($code -ne 200) { continue }
+            $taken = @{}
+            $profiles = $text | ConvertFrom-Json   # (kept in a variable: PS 5.1 hands a JSON list back as one object)
+            foreach ($prof in $profiles) { if ($prof.name) { $taken[$prof.name.ToLower()] = $true } }
+            return $taken
+        } catch { }
+    }
+    return $null
+}
+
+function Write-NameGrid([string[]]$names, $color) {
+    $w = ($names | Measure-Object -Property Length -Maximum).Maximum + 4
+    $perRow = [math]::Max(1, [math]::Floor(72 / $w))
+    for ($i = 0; $i -lt $names.Count; $i += $perRow) {
+        $row = $names[$i..([math]::Min($i + $perRow, $names.Count) - 1)]
+        Write-Host ('  ' + (($row | ForEach-Object { $_.PadRight($w) }) -join '')) -ForegroundColor $color
+    }
+}
+
+function Invoke-Generate([string]$Pattern, [string]$Where, [int]$Want) {
+    if ($Pattern -notmatch '^(\d{1,2})([clnCLN])$') {
+        Write-Warning "Pattern should look like 3c (3 letters/numbers), 4l (4 letters) or 5n (5 numbers)."
+        return
+    }
+    $len = [int]$Matches[1]; $kind = $Matches[2].ToLower()
+    $chars = $PatternSets[$kind]
+    $label = "$len-character ($($PatternWords[$kind]))"
+    if ($kind -eq 'l') { $label = "$len-letter" } elseif ($kind -eq 'n') { $label = "$len-number" }
+
+    if (-not $Where) { Write-Warning "Say which platform, e.g.  -Generate $Pattern -On Minecraft"; return }
+    $platName = Resolve-PlatformName $Where
+    if (-not $platName) { Write-Warning "Unknown platform '$Where'. Use -List to see them."; return }
+
+    # ---- Discord: can't be checked ----
+    if ($platName -eq 'Discord') {
+        Write-Host ''
+        Write-Host '  Discord names can''t be checked.' -ForegroundColor Yellow
+        Write-Host '  Discord only tells you if a name is free while you''re logged in, and making a script check names' -ForegroundColor DarkGray
+        Write-Host '  on your account breaks Discord''s rules (it can get the account banned). So these are NOT checked:' -ForegroundColor DarkGray
+        Write-Host '  paste them into Discord > Settings > My Account > Username to see which ones are free.' -ForegroundColor DarkGray
+        if ($len -lt 2 -or $len -gt 32) { Write-Warning 'Discord usernames are 2-32 characters.'; return }
+        $pool = New-NamePool $len $chars
+        $list = @(for ($i = 0; $i -lt $Want; $i++) { $n = Get-PoolName $pool; if ($null -eq $n) { break }; $n })
+        Write-Host ''
+        Write-Host "  $($list.Count) random $label names (NOT CHECKED)" -ForegroundColor White
+        Write-NameGrid $list 'Gray'
+        try { Set-Clipboard -Value ($list -join "`r`n"); Write-Host '  Copied to your clipboard.' -ForegroundColor DarkGray } catch { }
+        return
+    }
+
+    $plat = $Platforms | Where-Object { $_.Name -eq $platName } | Select-Object -First 1
+    $sample = -join (1..$len | ForEach-Object { $chars[0] })
+    $u = if ($plat.Lower) { $sample.ToLower() } else { $sample }
+    if ($plat.Rule -and -not ($u -cmatch "^(?:$($plat.Rule))$")) {
+        Write-Warning "$($plat.Name) doesn't allow $label names: $($plat.Hint)"
+        return
+    }
+
+    $pool = New-NamePool $len $chars
+    $limit = [math]::Min($MaxChecks, $pool.Space)
+    Write-Host ''
+    Write-Host "  Looking for $Want free $label names on $($plat.Name)..." -ForegroundColor Magenta
+    if ($pool.Space -le 50000 -and $len -le 3) {
+        Write-Host "  Heads up: almost every short name like this is already taken, so this may find few or none." -ForegroundColor DarkGray
+    }
+    Write-Host "  (Ctrl+C to stop. Stops after checking $limit names.)" -ForegroundColor DarkGray
+    Write-Host ''
+
+    $free = New-Object 'System.Collections.Generic.List[string]'
+    $likely = New-Object 'System.Collections.Generic.List[string]'
+    $checked = 0; $unclearStreak = 0; $blocked = $false
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $found = {
+        param($row)
+        $script:AllResults += $row
+        if ($row.Status -eq 'available') {
+            $free.Add($row.Username)
+            Write-Host ("  {0,3}. {1}" -f $free.Count, $row.Username) -ForegroundColor Green
+        } elseif ($row.Status -eq 'likely') {
+            $likely.Add($row.Username)
+        }
+    }
+
+    while ($free.Count -lt $Want -and $checked -lt $limit -and -not $blocked) {
+        Write-Progress -Activity "Finding $label names on $($plat.Name)" -Status "Checked $checked, found $($free.Count) of $Want" -PercentComplete ([int](100 * $free.Count / $Want))
+
+        if ($plat.Name -eq 'Minecraft') {
+            # fast path: 10 names per question to Mojang, then confirm the free ones properly
+            $batch = @(for ($i = 0; $i -lt 10 -and $checked + $i -lt $limit; $i++) { $n = Get-PoolName $pool; if ($null -eq $n) { break }; $n })
+            if ($batch.Count -eq 0) { break }
+            $taken = Test-MinecraftBatch $batch
+            if ($null -eq $taken) {
+                $unclearStreak++
+                if ($unclearStreak -ge 6) { $blocked = $true; break }
+                Start-Sleep -Seconds (5 * $unclearStreak)   # Mojang said slow down
+                continue
+            }
+            $unclearStreak = 0
+            $checked += $batch.Count
+            $maybe = @($batch | Where-Object { -not $taken.ContainsKey($_.ToLower()) })
+            if ($maybe.Count) {
+                $entries = @(foreach ($n in $maybe) { New-Entry $plat $n })
+                foreach ($row in (Resolve-Entries $entries)) { & $found $row; if ($free.Count -ge $Want) { break } }
+            }
+            Start-Sleep -Milliseconds 400
+        } else {
+            # any other platform: its normal checks, a few names at a time
+            $batch = @(for ($i = 0; $i -lt 6 -and $checked + $i -lt $limit; $i++) { $n = Get-PoolName $pool; if ($null -eq $n) { break }; $n })
+            if ($batch.Count -eq 0) { break }
+            $entries = @(foreach ($n in $batch) { New-Entry $plat $n })
+            foreach ($row in (Resolve-Entries $entries)) {
+                $checked++
+                if (@('unknown', 'error') -contains $row.Status) { $unclearStreak++ } else { $unclearStreak = 0 }
+                & $found $row
+                if ($free.Count -ge $Want) { break }
+            }
+            if ($unclearStreak -ge 24) { $blocked = $true; break }
+            Start-Sleep -Milliseconds 800
+        }
+    }
+    Write-Progress -Activity 'Username Finder' -Completed
+    $sw.Stop()
+
+    Write-Host ''
+    if ($free.Count) {
+        Write-Host ("  {0} free {1} names on {2}  (checked {3} in {4:N0}s)" -f $free.Count, $label, $plat.Name, $checked, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
+        Write-Host ('  ' + ('-' * 76)) -ForegroundColor DarkGray
+        Write-NameGrid @($free) 'White'
+        try { Set-Clipboard -Value (@($free) -join "`r`n"); Write-Host '  Copied the list to your clipboard.' -ForegroundColor DarkGray } catch { }
+    } else {
+        Write-Host ("  No free {0} names found on {1} after checking {2}." -f $label, $plat.Name, $checked) -ForegroundColor Yellow
+    }
+    if ($likely.Count) {
+        Write-Host ''
+        Write-Host '  Likely free too (not fully confirmed):' -ForegroundColor Cyan
+        Write-NameGrid @($likely) 'Cyan'
+    }
+    if ($blocked) {
+        Write-Host ''
+        Write-Host "  Stopped early: $($plat.Name) started blocking checks. Wait a few minutes and try again." -ForegroundColor Yellow
+    } elseif ($free.Count -lt $Want -and $checked -ge $limit) {
+        Write-Host ''
+        Write-Host "  Stopped after $checked checks. Try a longer pattern, or raise the limit with -MaxChecks 10000." -ForegroundColor DarkGray
+    }
+    if ($plat.Name -eq 'Minecraft' -and $free.Count) {
+        Write-Host '  Note: a few "free" Minecraft names still can''t be claimed (blocked words or a name on its 37-day hold).' -ForegroundColor DarkGray
+    }
+}
+
+# --------------------------------------------------------------------------- #
 #  Main
 # --------------------------------------------------------------------------- #
 if ($List) {
@@ -682,6 +908,8 @@ $script:AllResults = @()
 
 if ($SelfTest) {
     Invoke-SelfTest
+} elseif ($Generate) {
+    Invoke-Generate $Generate $Platform $Count
 } elseif ($Name) {
     Invoke-Search $Name
 } else {
@@ -700,10 +928,17 @@ if ($SelfTest) {
     Write-Host "  Checks $($Plats.Count) platforms. Type names separated by spaces or commas." -ForegroundColor DarkGray
     Write-Host "  Add a * after a name to also try variations (e.g. coral*). Leave blank to quit." -ForegroundColor DarkGray
     Write-Host "  AVAILABLE = confirmed by strong sources.  LIKELY FREE = leans free, not fully confirmed." -ForegroundColor DarkGray
+    Write-Host "  Find free names by pattern: type e.g.  4l minecraft 25   (3c = 3 letters/numbers, 4l = 4 letters, 5n = 5 numbers)" -ForegroundColor DarkGray
     while ($true) {
         Write-Host ''
         $line = Read-Host '  Username(s)'
         if ([string]::IsNullOrWhiteSpace($line)) { break }
+        if ($line -match '^\s*(\d{1,2}[clnCLN])\s+(.+?)(?:\s+(\d{1,3}))?\s*$') {
+            $want = 25
+            if ($Matches[3]) { $want = [int]$Matches[3] }
+            Invoke-Generate $Matches[1] $Matches[2] $want
+            continue
+        }
         $plain = @(); $varied = @()
         foreach ($n in (Get-NameList $line)) {
             if ($n.EndsWith('*')) { $varied += $n.TrimEnd('*') } else { $plain += $n }

@@ -51,6 +51,31 @@ More examples:
 
 In the interactive prompt, put `*` after a name (`coral*`) to also try variations.
 
+### Find free names by pattern
+
+Ask for a pattern and a platform, and it keeps trying random names until it finds that many free ones:
+
+```powershell
+usernamefinder -Generate 4l -On Minecraft -Count 25     # 25 free 4-letter Minecraft names
+usernamefinder -Generate 5c -On Roblox -Count 50        # 50 free 5-character (letters/numbers) Roblox names
+usernamefinder -Generate 4n -On GitHub                  # 4-number names (25 by default)
+```
+
+At the interactive prompt, type `4l minecraft 25` the same way.
+
+| Pattern | Means |
+|---|---|
+| `3c` | 3 characters: letters and numbers |
+| `4l` | 4 letters only |
+| `5n` | 5 numbers only |
+
+- Free names show up as they're found, and the full list is copied to your clipboard at the end.
+- **Minecraft** is fast. It asks Mojang about 10 names at once, then double-checks every free one with all three Minecraft sources before listing it. A few "free" Minecraft names still can't be claimed, for example names with blocked words or names in their 37-day hold after a change.
+- **Other platforms** use their normal checks, a few names at a time. If a site starts blocking checks, the search stops early and tells you.
+- It stops after checking 2,000 names. Raise that with `-MaxChecks 10000`.
+- Almost every short name (2-3 characters) is already taken on big platforms, so expect few or no results there. 4-5 characters works much better.
+- **Discord can't be checked.** Discord only says whether a name is free while you're logged in, and having a script check names on your account breaks Discord's rules and can get it banned. `-On Discord` gives you random names marked **NOT CHECKED** to try yourself in Settings > My Account > Username.
+
 To run the `.ps1` directly (`.\UsernameFinder.ps1 coral`), allow scripts once with:
 
 ```powershell
